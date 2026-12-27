@@ -44,6 +44,11 @@ struct Snapshot {
     int8_t hourly_temperature[HOURLY_COUNT] = {};
     uint8_t hourly_count = 0;
     uint32_t revision = 0;
+    // millis() de la última consulta correcta; 0 si aún no ha habido ninguna.
+    // Permite a la UI avisar de que los datos mostrados son antiguos cuando
+    // una consulta posterior falla (has_data sigue a true con datos viejos).
+    uint32_t updated_at_ms = 0;
+    bool last_fetch_failed = false;
     char message[28] = "Configura METEO";
 };
 
@@ -81,9 +86,14 @@ inline void publish_result(const Snapshot &result) {
     portEXIT_CRITICAL(&snapshot_mux);
 }
 
-inline void finish_fetch_task(const Snapshot &result) {
+inline void finish_fetch_task(const Snapshot &result, bool success = false) {
     stop_wifi();
-    publish_result(result);
+    Snapshot published = result;
+    published.last_fetch_failed = !success;
+    if (success) {
+        published.updated_at_ms = millis();
+    }
+    publish_result(published);
     Serial.printf("[METEO] Consulta finalizada: %s\n", result.message);
     vTaskDelete(nullptr);
 }
@@ -265,7 +275,7 @@ inline void fetch_task(void *) {
                   static_cast<unsigned>(result.weather_code),
                   static_cast<unsigned>(result.hourly_count));
     snprintf(result.message, sizeof(result.message), "Actualizado");
-    finish_fetch_task(result);
+    finish_fetch_task(result, true);
 }
 
 inline void refresh() {

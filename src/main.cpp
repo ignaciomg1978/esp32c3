@@ -335,15 +335,22 @@ static uint32_t timer_last_sample_ms = 0;
 static uint32_t timer_last_second_ms = 0;
 static bool timer_running = false;
 
+static lv_obj_t *weather_sky_layer = nullptr;
 static lv_obj_t *weather_temperature_label = nullptr;
 static lv_obj_t *weather_condition_label = nullptr;
-static lv_obj_t *weather_icon_label = nullptr;
 static lv_obj_t *weather_humidity_label = nullptr;
 static lv_obj_t *weather_humidity_bar = nullptr;
 static lv_obj_t *weather_status_label = nullptr;
+static lv_obj_t *weather_chart_min_label = nullptr;
+static lv_obj_t *weather_chart_max_label = nullptr;
+static lv_obj_t *weather_chart_caption_label = nullptr;
 static lv_obj_t *weather_temperature_chart = nullptr;
 static lv_chart_series_t *weather_temperature_series = nullptr;
 static uint32_t weather_displayed_revision = UINT32_MAX;
+static uint32_t weather_displayed_age_minutes = UINT32_MAX;
+static weather_view_model::SkyCondition weather_displayed_sky =
+    weather_view_model::SkyCondition::Unknown;
+static bool weather_sky_drawn = false;
 static lv_obj_t *openai_balance_label = nullptr;
 static lv_obj_t *openai_spend_label = nullptr;
 static lv_obj_t *openai_status_label = nullptr;
@@ -661,6 +668,111 @@ static void add_app_header(lv_obj_t *screen, const char *title, lv_color_t accen
 
 }
 
+// --- Cielo de fondo de METEO ---------------------------------------------
+// Dibujo por bloques LVGL (sin imágenes ni glifos Unicode), en una capa
+// semitransparente detrás de los datos, en la esquina superior derecha.
+
+static lv_obj_t *make_sky_block(lv_obj_t *parent, int x, int y, int w, int h,
+                                lv_color_t color, lv_opa_t opa, int radius) {
+    lv_obj_t *block = lv_obj_create(parent);
+    lv_obj_remove_style_all(block);
+    lv_obj_set_size(block, w, h);
+    lv_obj_set_pos(block, x, y);
+    lv_obj_set_style_bg_color(block, color, 0);
+    lv_obj_set_style_bg_opa(block, opa, 0);
+    lv_obj_set_style_radius(block, radius, 0);
+    lv_obj_clear_flag(block, LV_OBJ_FLAG_CLICKABLE);
+    return block;
+}
+
+static void draw_sky_sun(lv_obj_t *layer, int cx, int cy, int radius, lv_opa_t opa) {
+    const lv_color_t sun = lv_color_hex(0xFFC857);
+    make_sky_block(layer, cx - radius, cy - radius, radius * 2, radius * 2,
+                   sun, opa, LV_RADIUS_CIRCLE);
+    constexpr int RAY = 5;
+    constexpr int GAP = 3;
+    make_sky_block(layer, cx - 1, cy - radius - GAP - RAY, 2, RAY, sun, opa, 1);
+    make_sky_block(layer, cx - 1, cy + radius + GAP, 2, RAY, sun, opa, 1);
+    make_sky_block(layer, cx - radius - GAP - RAY, cy - 1, RAY, 2, sun, opa, 1);
+    make_sky_block(layer, cx + radius + GAP, cy - 1, RAY, 2, sun, opa, 1);
+    // Rayos diagonales escalonados.
+    make_sky_block(layer, cx - radius - 4, cy - radius - 4, 3, 3, sun, opa, 1);
+    make_sky_block(layer, cx + radius + 1, cy - radius - 4, 3, 3, sun, opa, 1);
+    make_sky_block(layer, cx - radius - 4, cy + radius + 1, 3, 3, sun, opa, 1);
+    make_sky_block(layer, cx + radius + 1, cy + radius + 1, 3, 3, sun, opa, 1);
+}
+
+static void draw_sky_cloud(lv_obj_t *layer, int x, int y, lv_color_t color, lv_opa_t opa) {
+    // Base redondeada + dos bultos; x,y es la esquina superior izquierda
+    // de una nube de unos 44x20 px.
+    make_sky_block(layer, x + 4, y + 8, 36, 12, color, opa, 6);
+    make_sky_block(layer, x + 8, y + 2, 18, 18, color, opa, LV_RADIUS_CIRCLE);
+    make_sky_block(layer, x + 22, y, 16, 16, color, opa, LV_RADIUS_CIRCLE);
+}
+
+static void draw_weather_sky(weather_view_model::SkyCondition sky) {
+    if (weather_sky_layer == nullptr) return;
+    if (weather_sky_drawn && sky == weather_displayed_sky) return;
+    weather_displayed_sky = sky;
+    weather_sky_drawn = true;
+    lv_obj_clean(weather_sky_layer);
+
+    const lv_color_t cloud = lv_color_hex(0x8FA3B8);
+    const lv_color_t cloud_dark = lv_color_hex(0x5E7186);
+    using weather_view_model::SkyCondition;
+    switch (sky) {
+        case SkyCondition::Clear:
+            draw_sky_sun(weather_sky_layer, 100, 42, 13, LV_OPA_50);
+            break;
+        case SkyCondition::PartlyCloudy:
+            draw_sky_sun(weather_sky_layer, 88, 34, 9, LV_OPA_50);
+            draw_sky_cloud(weather_sky_layer, 80, 44, cloud, LV_OPA_60);
+            break;
+        case SkyCondition::Cloudy:
+            draw_sky_cloud(weather_sky_layer, 78, 36, cloud, LV_OPA_60);
+            break;
+        case SkyCondition::Fog:
+            draw_sky_cloud(weather_sky_layer, 78, 30, cloud, LV_OPA_50);
+            for (int i = 0; i < 3; ++i) {
+                make_sky_block(weather_sky_layer, 84 + (i % 2) * 4, 54 + i * 6,
+                               34, 2, cloud, LV_OPA_50, 1);
+            }
+            break;
+        case SkyCondition::Rain:
+            draw_sky_cloud(weather_sky_layer, 78, 30, cloud_dark, LV_OPA_70);
+            for (int i = 0; i < 3; ++i) {
+                const int drop_x = 88 + i * 12;
+                make_sky_block(weather_sky_layer, drop_x, 54, 2, 5,
+                               lv_color_hex(0x43B7FF), LV_OPA_80, 1);
+                make_sky_block(weather_sky_layer, drop_x - 2, 60, 2, 5,
+                               lv_color_hex(0x43B7FF), LV_OPA_80, 1);
+            }
+            break;
+        case SkyCondition::Snow:
+            draw_sky_cloud(weather_sky_layer, 78, 30, cloud, LV_OPA_60);
+            for (int i = 0; i < 3; ++i) {
+                const int flake_x = 88 + i * 12;
+                make_sky_block(weather_sky_layer, flake_x, 56, 4, 4,
+                               lv_color_hex(0xDFF4FF), LV_OPA_90, LV_RADIUS_CIRCLE);
+                make_sky_block(weather_sky_layer, flake_x + 5, 64, 3, 3,
+                               lv_color_hex(0xDFF4FF), LV_OPA_70, LV_RADIUS_CIRCLE);
+            }
+            break;
+        case SkyCondition::Storm:
+            draw_sky_cloud(weather_sky_layer, 78, 30, cloud_dark, LV_OPA_80);
+            // Rayo escalonado bajo la nube.
+            make_sky_block(weather_sky_layer, 100, 52, 5, 8,
+                           lv_color_hex(0xFFD43B), LV_OPA_90, 1);
+            make_sky_block(weather_sky_layer, 96, 59, 9, 4,
+                           lv_color_hex(0xFFD43B), LV_OPA_90, 1);
+            make_sky_block(weather_sky_layer, 94, 63, 5, 8,
+                           lv_color_hex(0xFFD43B), LV_OPA_90, 1);
+            break;
+        case SkyCondition::Unknown:
+            break;
+    }
+}
+
 static void update_weather_chart(const weather_service::Snapshot &data) {
     if (weather_temperature_chart == nullptr || weather_temperature_series == nullptr) return;
 
@@ -678,53 +790,97 @@ static void update_weather_chart(const weather_service::Snapshot &data) {
                                   index, value);
     }
     lv_chart_refresh(weather_temperature_chart);
+
+    if (data.has_data && range.has_values) {
+        int16_t data_minimum = data.hourly_temperature[0];
+        int16_t data_maximum = data.hourly_temperature[0];
+        for (uint8_t index = 1; index < data.hourly_count; ++index) {
+            if (data.hourly_temperature[index] < data_minimum) {
+                data_minimum = data.hourly_temperature[index];
+            }
+            if (data.hourly_temperature[index] > data_maximum) {
+                data_maximum = data.hourly_temperature[index];
+            }
+        }
+        lv_label_set_text_fmt(weather_chart_min_label, "%dC",
+                              static_cast<int>(data_minimum));
+        lv_label_set_text_fmt(weather_chart_max_label, "%dC",
+                              static_cast<int>(data_maximum));
+    } else {
+        lv_label_set_text(weather_chart_min_label, "--");
+        lv_label_set_text(weather_chart_max_label, "--");
+    }
 }
 
 static void update_weather_widgets() {
     const weather_service::Snapshot data = weather_service::get_snapshot();
-    if (data.revision == weather_displayed_revision) return;
+    const bool stale = data.has_data && data.last_fetch_failed;
+    const uint32_t age_minutes = data.updated_at_ms == 0
+        ? UINT32_MAX
+        : (millis() - data.updated_at_ms) / 60000UL;
+    if (data.revision == weather_displayed_revision &&
+        age_minutes == weather_displayed_age_minutes) return;
     weather_displayed_revision = data.revision;
+    weather_displayed_age_minutes = age_minutes;
 
     update_weather_chart(data);
+    draw_weather_sky(data.has_data
+                         ? weather_view_model::sky_condition(data.weather_code)
+                         : weather_view_model::SkyCondition::Unknown);
+
+    // Datos antiguos tras un fallo: se atenúan para que no parezcan actuales.
+    const lv_color_t temperature_color = stale
+        ? lv_color_make(140, 148, 160) : lv_color_white();
+    const lv_color_t accent_color = stale
+        ? lv_color_make(90, 105, 120) : APPS[0].accent;
+    lv_obj_set_style_text_color(weather_temperature_label, temperature_color, 0);
+    lv_obj_set_style_text_color(weather_humidity_label, accent_color, 0);
+    lv_obj_set_style_bg_color(weather_humidity_bar, accent_color, LV_PART_INDICATOR);
+    lv_chart_set_series_color(weather_temperature_chart,
+                              weather_temperature_series, accent_color);
+
     if (data.has_data) {
         char temperature[16];
         const int value = data.temperature_tenths;
         if (value < 0) {
-            snprintf(temperature, sizeof(temperature), "-%d.%d C", (-value) / 10, (-value) % 10);
+            snprintf(temperature, sizeof(temperature), "-%d.%dC", (-value) / 10, (-value) % 10);
         } else {
-            snprintf(temperature, sizeof(temperature), "%d.%d C", value / 10, value % 10);
+            snprintf(temperature, sizeof(temperature), "%d.%dC", value / 10, value % 10);
         }
         lv_label_set_text(weather_temperature_label, temperature);
         lv_label_set_text(weather_condition_label,
                           weather_service::condition_text(data.weather_code));
-        const char glyph = weather_view_model::condition_glyph(data.weather_code);
-        const char glyph_text[] = {glyph, '\0'};
-        lv_label_set_text(weather_icon_label, glyph_text);
-        switch (glyph) {
-            case '*': lv_obj_set_style_text_color(weather_icon_label, lv_color_hex(0xFFC857), 0); break;
-            case '~': lv_obj_set_style_text_color(weather_icon_label, lv_color_hex(0xC0CAD8), 0); break;
-            case '=': lv_obj_set_style_text_color(weather_icon_label, lv_color_hex(0xAAB6C5), 0); break;
-            case '/': lv_obj_set_style_text_color(weather_icon_label, lv_color_hex(0x43B7FF), 0); break;
-            case '+': lv_obj_set_style_text_color(weather_icon_label, lv_color_hex(0xA6E5FF), 0); break;
-            case '!': lv_obj_set_style_text_color(weather_icon_label, lv_color_hex(0xFFD43B), 0); break;
-            default: lv_obj_set_style_text_color(weather_icon_label, lv_color_hex(0x8993A2), 0); break;
-        }
         lv_label_set_text_fmt(weather_humidity_label, "%d%%", data.humidity);
         const int humidity = data.humidity < 0 ? 0 : (data.humidity > 100 ? 100 : data.humidity);
         lv_bar_set_value(weather_humidity_bar, humidity, LV_ANIM_OFF);
     } else {
-        lv_label_set_text(weather_temperature_label, "--.- C");
+        lv_label_set_text(weather_temperature_label, "--.-C");
         lv_label_set_text(weather_condition_label, data.message);
-        lv_label_set_text(weather_icon_label, "?");
-        lv_obj_set_style_text_color(weather_icon_label, lv_color_hex(0x8993A2), 0);
         lv_label_set_text(weather_humidity_label, "--%");
         lv_bar_set_value(weather_humidity_bar, 0, LV_ANIM_OFF);
     }
 
-    lv_label_set_text(weather_status_label, data.message);
+    if (stale) {
+        lv_obj_set_style_text_color(weather_status_label,
+                                    lv_color_hex(0xFFB84D), 0);
+        lv_label_set_text(weather_status_label, "Sin conexion");
+        if (age_minutes == UINT32_MAX) {
+            lv_label_set_text(weather_chart_caption_label, "datos antiguos");
+        } else if (age_minutes < 60) {
+            lv_label_set_text_fmt(weather_chart_caption_label, "hace %lu min",
+                                  static_cast<unsigned long>(age_minutes));
+        } else {
+            lv_label_set_text_fmt(weather_chart_caption_label, "hace %lu h",
+                                  static_cast<unsigned long>(age_minutes / 60));
+        }
+    } else {
+        lv_obj_set_style_text_color(weather_status_label,
+                                    lv_color_make(130, 140, 155), 0);
+        lv_label_set_text(weather_status_label, data.message);
+        lv_label_set_text(weather_chart_caption_label, "6 h");
+    }
     lv_obj_invalidate(weather_temperature_label);
     lv_obj_invalidate(weather_condition_label);
-    lv_obj_invalidate(weather_icon_label);
     lv_obj_invalidate(weather_humidity_label);
     lv_obj_invalidate(weather_status_label);
     lv_obj_invalidate(weather_temperature_chart);
@@ -732,30 +888,42 @@ static void update_weather_widgets() {
 
 static void build_weather_app(lv_obj_t *screen) {
     add_app_header(screen, "METEO", APPS[0].accent);
-    weather_icon_label = make_label(screen, "?", &lv_font_montserrat_16,
-                                    lv_color_make(130, 140, 155));
-    lv_obj_set_pos(weather_icon_label, 103, 3);
 
-    weather_temperature_label = make_label(screen, "--.- C", &lv_font_montserrat_20,
+    // Capa del cielo de fondo, detrás del resto de widgets de la app.
+    weather_sky_layer = lv_obj_create(screen);
+    lv_obj_remove_style_all(weather_sky_layer);
+    lv_obj_set_size(weather_sky_layer, 128, 128);
+    lv_obj_set_pos(weather_sky_layer, 0, 0);
+    lv_obj_clear_flag(weather_sky_layer, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(weather_sky_layer, LV_OBJ_FLAG_SCROLLABLE);
+    weather_sky_drawn = false;
+
+    weather_status_label = make_label(screen, "Conectando...", &lv_font_montserrat_10,
+                                      lv_color_make(130, 140, 155));
+    lv_obj_set_width(weather_status_label, 62);
+    lv_obj_set_style_text_align(weather_status_label, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_pos(weather_status_label, 58, 8);
+
+    weather_temperature_label = make_label(screen, "--.-C", &lv_font_montserrat_24,
                                            lv_color_white());
-    lv_obj_set_pos(weather_temperature_label, 7, 29);
+    lv_obj_set_pos(weather_temperature_label, 7, 27);
 
     weather_condition_label = make_label(screen, "Esperando datos", &lv_font_montserrat_10,
                                          lv_color_make(170, 180, 195));
     lv_obj_set_width(weather_condition_label, 72);
     lv_label_set_long_mode(weather_condition_label, LV_LABEL_LONG_WRAP);
-    lv_obj_set_pos(weather_condition_label, 8, 53);
+    lv_obj_set_pos(weather_condition_label, 8, 57);
 
-    weather_humidity_label = make_label(screen, "--%", &lv_font_montserrat_12,
+    weather_humidity_label = make_label(screen, "--%", &lv_font_montserrat_16,
                                         APPS[0].accent);
-    lv_obj_set_pos(weather_humidity_label, 91, 31);
+    lv_obj_set_pos(weather_humidity_label, 90, 58);
     lv_obj_t *humidity_caption = make_label(screen, "HUM", &lv_font_montserrat_10,
                                             lv_color_make(130, 140, 155));
-    lv_obj_set_pos(humidity_caption, 89, 47);
+    lv_obj_set_pos(humidity_caption, 92, 77);
 
     weather_humidity_bar = lv_bar_create(screen);
     lv_obj_set_size(weather_humidity_bar, 38, 6);
-    lv_obj_set_pos(weather_humidity_bar, 84, 63);
+    lv_obj_set_pos(weather_humidity_bar, 84, 90);
     lv_bar_set_range(weather_humidity_bar, 0, 100);
     lv_bar_set_value(weather_humidity_bar, 0, LV_ANIM_OFF);
     lv_obj_set_style_radius(weather_humidity_bar, 3, LV_PART_MAIN);
@@ -764,8 +932,8 @@ static void build_weather_app(lv_obj_t *screen) {
     lv_obj_set_style_bg_color(weather_humidity_bar, APPS[0].accent, LV_PART_INDICATOR);
 
     weather_temperature_chart = lv_chart_create(screen);
-    lv_obj_set_size(weather_temperature_chart, 112, 27);
-    lv_obj_set_pos(weather_temperature_chart, 8, 77);
+    lv_obj_set_size(weather_temperature_chart, 72, 18);
+    lv_obj_set_pos(weather_temperature_chart, 8, 86);
     lv_chart_set_type(weather_temperature_chart, LV_CHART_TYPE_LINE);
     lv_chart_set_point_count(weather_temperature_chart, weather_service::HOURLY_COUNT);
     lv_chart_set_div_line_count(weather_temperature_chart, 2, 0);
@@ -777,11 +945,20 @@ static void build_weather_app(lv_obj_t *screen) {
     weather_temperature_series = lv_chart_add_series(
         weather_temperature_chart, APPS[0].accent, LV_CHART_AXIS_PRIMARY_Y);
 
-    weather_status_label = make_label(screen, "Conectando...", &lv_font_montserrat_10,
-                                      lv_color_make(130, 140, 155));
-    lv_obj_set_pos(weather_status_label, 8, 104);
+    const lv_color_t caption_color = lv_color_make(130, 140, 155);
+    weather_chart_min_label = make_label(screen, "--", &lv_font_montserrat_10, caption_color);
+    lv_obj_set_pos(weather_chart_min_label, 8, 104);
+    weather_chart_caption_label = make_label(screen, "6 h", &lv_font_montserrat_10, caption_color);
+    lv_obj_set_width(weather_chart_caption_label, 44);
+    lv_obj_set_style_text_align(weather_chart_caption_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(weather_chart_caption_label, 22, 104);
+    weather_chart_max_label = make_label(screen, "--", &lv_font_montserrat_10, caption_color);
+    lv_obj_set_width(weather_chart_max_label, 24);
+    lv_obj_set_style_text_align(weather_chart_max_label, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_pos(weather_chart_max_label, 56, 104);
 
     weather_displayed_revision = UINT32_MAX;
+    weather_displayed_age_minutes = UINT32_MAX;
     update_weather_widgets();
     finalize_screen_state();
 }
