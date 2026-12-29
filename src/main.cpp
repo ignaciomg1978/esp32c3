@@ -6,6 +6,7 @@
 #include "weather_view_model.h"
 #include "timer_view_model.h"
 #include "openai_metrics_service.h"
+#include "homelab_service.h"
 
 
 #if 0
@@ -351,6 +352,15 @@ static uint32_t weather_displayed_age_minutes = UINT32_MAX;
 static weather_view_model::SkyCondition weather_displayed_sky =
     weather_view_model::SkyCondition::Unknown;
 static bool weather_sky_drawn = false;
+static lv_obj_t *homelab_cpu_value = nullptr;
+static lv_obj_t *homelab_cpu_bar = nullptr;
+static lv_obj_t *homelab_ram_value = nullptr;
+static lv_obj_t *homelab_ram_bar = nullptr;
+static lv_obj_t *homelab_status_label = nullptr;
+static lv_obj_t *homelab_service_leds[homelab_service::MAX_SERVICES] = {};
+static lv_obj_t *homelab_service_labels[homelab_service::MAX_SERVICES] = {};
+static uint32_t homelab_displayed_revision = UINT32_MAX;
+static uint32_t homelab_displayed_age_minutes = UINT32_MAX;
 static lv_obj_t *openai_balance_label = nullptr;
 static lv_obj_t *openai_spend_label = nullptr;
 static lv_obj_t *openai_status_label = nullptr;
@@ -963,32 +973,146 @@ static void build_weather_app(lv_obj_t *screen) {
     finalize_screen_state();
 }
 
-static void add_metric_bar(lv_obj_t *screen, const char *name, int value, int y,
-                           lv_color_t color) {
+static void add_metric_bar(lv_obj_t *screen, const char *name, int y,
+                           lv_color_t color, lv_obj_t **value_label_out,
+                           lv_obj_t **bar_out) {
     lv_obj_t *label = make_label(screen, name, &lv_font_montserrat_12, lv_color_white());
     lv_obj_set_pos(label, 8, y);
 
-    lv_obj_t *value_label = make_label(screen, "", &lv_font_montserrat_12, color);
-    lv_label_set_text_fmt(value_label, "%d%%", value);
-    lv_obj_align(value_label, LV_ALIGN_TOP_RIGHT, -8, y);
+    lv_obj_t *value_label = make_label(screen, "--%", &lv_font_montserrat_12, color);
+    lv_obj_set_width(value_label, 36);
+    lv_obj_set_style_text_align(value_label, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_pos(value_label, 84, y);
 
     lv_obj_t *bar = lv_bar_create(screen);
     lv_obj_set_size(bar, 112, 7);
     lv_obj_set_pos(bar, 8, y + 15);
-    lv_bar_set_value(bar, value, LV_ANIM_OFF);
+    lv_bar_set_range(bar, 0, 100);
+    lv_bar_set_value(bar, 0, LV_ANIM_OFF);
     lv_obj_set_style_bg_color(bar, lv_color_make(40, 45, 55), LV_PART_MAIN);
     lv_obj_set_style_bg_color(bar, color, LV_PART_INDICATOR);
+    *value_label_out = value_label;
+    *bar_out = bar;
+}
+
+static void update_homelab_widgets() {
+    const homelab_service::Snapshot data = homelab_service::get_snapshot();
+    const bool stale = data.has_data && data.last_fetch_failed;
+    const uint32_t age_minutes = data.updated_at_ms == 0
+        ? UINT32_MAX
+        : (millis() - data.updated_at_ms) / 60000UL;
+    if (data.revision == homelab_displayed_revision &&
+        age_minutes == homelab_displayed_age_minutes) return;
+    homelab_displayed_revision = data.revision;
+    homelab_displayed_age_minutes = age_minutes;
+
+    const lv_color_t cpu_color = stale ? lv_color_make(90, 105, 100)
+                                       : lv_color_make(70, 220, 130);
+    const lv_color_t ram_color = stale ? lv_color_make(115, 105, 80)
+                                       : lv_color_make(255, 190, 60);
+    lv_obj_set_style_text_color(homelab_cpu_value, cpu_color, 0);
+    lv_obj_set_style_bg_color(homelab_cpu_bar, cpu_color, LV_PART_INDICATOR);
+    lv_obj_set_style_text_color(homelab_ram_value, ram_color, 0);
+    lv_obj_set_style_bg_color(homelab_ram_bar, ram_color, LV_PART_INDICATOR);
+
+    if (data.has_data) {
+        lv_label_set_text_fmt(homelab_cpu_value, "%u%%", data.cpu_percent);
+        lv_bar_set_value(homelab_cpu_bar, data.cpu_percent, LV_ANIM_OFF);
+        lv_label_set_text_fmt(homelab_ram_value, "%u%%", data.ram_percent);
+        lv_bar_set_value(homelab_ram_bar, data.ram_percent, LV_ANIM_OFF);
+    } else {
+        lv_label_set_text(homelab_cpu_value, "--%");
+        lv_bar_set_value(homelab_cpu_bar, 0, LV_ANIM_OFF);
+        lv_label_set_text(homelab_ram_value, "--%");
+        lv_bar_set_value(homelab_ram_bar, 0, LV_ANIM_OFF);
+    }
+
+    uint8_t services_up = 0;
+    for (uint8_t index = 0; index < homelab_service::MAX_SERVICES; ++index) {
+        const bool visible = data.has_data && index < data.service_count;
+        if (visible && data.services[index].up) ++services_up;
+        if (!visible) {
+            lv_obj_add_flag(homelab_service_leds[index], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(homelab_service_labels[index], LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        lv_obj_clear_flag(homelab_service_leds[index], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(homelab_service_labels[index], LV_OBJ_FLAG_HIDDEN);
+        const bool up = data.services[index].up;
+        lv_obj_set_style_bg_color(
+            homelab_service_leds[index],
+            up ? lv_color_make(70, 220, 130) : lv_color_make(255, 80, 80), 0);
+        lv_obj_set_style_text_color(
+            homelab_service_labels[index],
+            up ? lv_color_make(200, 210, 220) : lv_color_make(255, 120, 120), 0);
+        lv_label_set_text(homelab_service_labels[index], data.services[index].name);
+    }
+
+    if (stale) {
+        lv_obj_set_style_text_color(homelab_status_label,
+                                    lv_color_hex(0xFFB84D), 0);
+        if (age_minutes == UINT32_MAX) {
+            lv_label_set_text(homelab_status_label, "Sin conexion");
+        } else if (age_minutes < 60) {
+            lv_label_set_text_fmt(homelab_status_label, "hace %lu min",
+                                  static_cast<unsigned long>(age_minutes));
+        } else {
+            lv_label_set_text_fmt(homelab_status_label, "hace %lu h",
+                                  static_cast<unsigned long>(age_minutes / 60));
+        }
+    } else if (data.has_data && data.service_count > 0 &&
+               services_up < data.service_count) {
+        lv_obj_set_style_text_color(homelab_status_label,
+                                    lv_color_make(255, 80, 80), 0);
+        lv_label_set_text_fmt(homelab_status_label, "%u/%u UP",
+                              services_up, data.service_count);
+    } else {
+        lv_obj_set_style_text_color(homelab_status_label,
+                                    lv_color_make(130, 140, 155), 0);
+        lv_label_set_text(homelab_status_label, data.message);
+    }
 }
 
 static void build_homelab_app(lv_obj_t *screen) {
     add_app_header(screen, "HOMELAB", APPS[1].accent);
-    add_metric_bar(screen, "CPU", 34, 29, lv_color_make(70, 220, 130));
-    add_metric_bar(screen, "RAM", 61, 58, lv_color_make(255, 190, 60));
 
-    lv_obj_t *status = make_label(screen, "SERVICIOS  6/6 UP", &lv_font_montserrat_12,
-                                  lv_color_make(70, 220, 130));
-    lv_obj_align(status, LV_ALIGN_BOTTOM_MID, 0, -20);
+    homelab_status_label = make_label(screen, "Conectando...", &lv_font_montserrat_10,
+                                      lv_color_make(130, 140, 155));
+    lv_obj_set_width(homelab_status_label, 52);
+    lv_obj_set_style_text_align(homelab_status_label, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_pos(homelab_status_label, 68, 8);
 
+    add_metric_bar(screen, "CPU", 26, lv_color_make(70, 220, 130),
+                   &homelab_cpu_value, &homelab_cpu_bar);
+    add_metric_bar(screen, "RAM", 50, lv_color_make(255, 190, 60),
+                   &homelab_ram_value, &homelab_ram_bar);
+
+    // Rejilla de servicios: 2 columnas x 3 filas, LED + nombre.
+    for (uint8_t index = 0; index < homelab_service::MAX_SERVICES; ++index) {
+        const int x = 8 + (index % 2) * 62;
+        const int y = 78 + (index / 2) * 12;
+        lv_obj_t *led = lv_obj_create(screen);
+        lv_obj_remove_style_all(led);
+        lv_obj_set_size(led, 7, 7);
+        lv_obj_set_pos(led, x, y + 2);
+        lv_obj_set_style_radius(led, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(led, lv_color_make(70, 220, 130), 0);
+        lv_obj_set_style_bg_opa(led, LV_OPA_COVER, 0);
+        lv_obj_add_flag(led, LV_OBJ_FLAG_HIDDEN);
+        homelab_service_leds[index] = led;
+
+        lv_obj_t *label = make_label(screen, "", &lv_font_montserrat_10,
+                                     lv_color_make(200, 210, 220));
+        lv_obj_set_width(label, 50);
+        lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+        lv_obj_set_pos(label, x + 11, y);
+        lv_obj_add_flag(label, LV_OBJ_FLAG_HIDDEN);
+        homelab_service_labels[index] = label;
+    }
+
+    homelab_displayed_revision = UINT32_MAX;
+    homelab_displayed_age_minutes = UINT32_MAX;
+    update_homelab_widgets();
     finalize_screen_state();
 }
 
@@ -1217,6 +1341,7 @@ static void navigate_launcher(int8_t direction) {
 static void open_selected_app() {
     app_is_open = true;
     if (selected_app == 0) weather_service::refresh_if_due();
+    if (selected_app == 1) homelab_service::refresh_if_due();
     if (selected_app == 3) openai_metrics::refresh_if_due();
     load_animated(create_app_screen(), LV_SCR_LOAD_ANIM_FADE_IN);
     timer_last_second_ms = millis();
@@ -1339,9 +1464,13 @@ void loop() {
 
         const uint32_t now = millis();
                 weather_service::refresh_if_due();
+        if (app_is_open && selected_app == 1) homelab_service::refresh_if_due();
         openai_metrics::refresh_if_due();
         if (app_is_open && selected_app == 0) {
             update_weather_widgets();
+        }
+        if (app_is_open && selected_app == 1) {
+            update_homelab_widgets();
         }
         if (app_is_open && selected_app == 3) {
             update_openai_widgets();

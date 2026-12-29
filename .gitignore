@@ -5,3 +5,6 @@
 .vscode/ipch
 include/openai_metrics_secrets.h
 include/weather_secrets.h
+include/homelab_secrets.h
+*.patch
+

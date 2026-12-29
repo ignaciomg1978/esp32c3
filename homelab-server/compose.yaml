@@ -1,0 +1,16 @@
+services:
+  llavero-homelab:
+    build: .
+    container_name: llavero-homelab
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      # Cambia el token por uno tuyo y pon el mismo en
+      # include/homelab_secrets.h del firmware.
+      LLAVERO_TOKEN: "cambia-este-token"
+      # Servicios a comprobar: host+puerto (TCP) o url (HTTP).
+      # Usa la IP LAN de TrueNAS o de cada servicio.
+      LLAVERO_SERVICES: >-
+        [{"name": "truenas", "host": "192.168.1.10", "port": 443},
+         {"name": "plex", "host": "192.168.1.10", "port": 32400}]

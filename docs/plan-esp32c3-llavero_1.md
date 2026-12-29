@@ -167,11 +167,11 @@ src/main.cpp                 (launcher LVGL y pantallas iniciales de las apps)
 - [x] Añadir tests Unity de límites del gráfico y clasificación de glifos
 - [ ] Revisar composición/legibilidad física de la nueva pantalla METEO
 
-### Fase 5 — App: Monitor de homelab (TrueNAS / Docker) 🟡 BLOQUEADA POR FALTA DE ENDPOINT
-- [ ] Decidir origen de datos y facilitar URL/esquema de respuesta (endpoint REST propio, Prometheus u otro)
-- [ ] Exponer esos datos desde el lado del servidor si hace falta
-- [ ] UI: gráfico de área de CPU/RAM, LEDs de estado Up/Down por contenedor
-- [ ] Alertas visuales (color rojo) si algún servicio crítico cae
+### Fase 5 — App: Monitor de homelab (TrueNAS / Docker) 🟡 IMPLEMENTADO; DESPLIEGUE Y PRUEBA EN HARDWARE PENDIENTES
+- [x] Decidir origen de datos: contenedor propio en TrueNAS que sirve JSON en `GET /status` (`homelab-server/`), con token por cabecera y comprobación de servicios por TCP/HTTP sin montar el socket de Docker
+- [ ] Desplegar `homelab-server/` en TrueNAS y configurar `include/homelab_secrets.h` (URL + token)
+- [x] UI: barras de CPU/RAM reales, LEDs de estado Up/Down por servicio (máx. 6) y aviso de datos antiguos sin conexión
+- [x] Alertas visuales (color rojo) si algún servicio cae
 
 ### Fase 6 — App: Gasto y créditos API OpenAI 🟡 CONSULTA VERIFICADA; RECONCILIACIÓN PENDIENTE
 - [x] Precisar que el `API credit balance` es distinto del gasto del periodo y del límite organizacional
