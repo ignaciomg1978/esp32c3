@@ -1027,10 +1027,8 @@ static void update_homelab_widgets() {
         lv_bar_set_value(homelab_ram_bar, 0, LV_ANIM_OFF);
     }
 
-    uint8_t services_up = 0;
     for (uint8_t index = 0; index < homelab_service::MAX_SERVICES; ++index) {
-        const bool visible = data.has_data && index < data.service_count;
-        if (visible && data.services[index].up) ++services_up;
+        const bool visible = data.has_data && index < data.display_count;
         if (!visible) {
             lv_obj_add_flag(homelab_service_leds[index], LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(homelab_service_labels[index], LV_OBJ_FLAG_HIDDEN);
@@ -1060,12 +1058,15 @@ static void update_homelab_widgets() {
             lv_label_set_text_fmt(homelab_status_label, "hace %lu h",
                                   static_cast<unsigned long>(age_minutes / 60));
         }
-    } else if (data.has_data && data.service_count > 0 &&
-               services_up < data.service_count) {
-        lv_obj_set_style_text_color(homelab_status_label,
-                                    lv_color_make(255, 80, 80), 0);
+    } else if (data.has_data && data.service_count > 0) {
+        const bool all_up = data.services_up >= data.service_count;
+        lv_obj_set_style_text_color(
+            homelab_status_label,
+            all_up ? lv_color_make(70, 220, 130)
+                   : lv_color_make(255, 80, 80),
+            0);
         lv_label_set_text_fmt(homelab_status_label, "%u/%u UP",
-                              services_up, data.service_count);
+                              data.services_up, data.service_count);
     } else {
         lv_obj_set_style_text_color(homelab_status_label,
                                     lv_color_make(130, 140, 155), 0);

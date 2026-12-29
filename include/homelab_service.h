@@ -11,7 +11,8 @@
 
 namespace homelab_service {
 
-constexpr uint8_t MAX_SERVICES = 6;
+constexpr uint8_t MAX_SERVICES = 6;         // huecos en pantalla
+constexpr uint8_t MAX_TRACKED_SERVICES = 24;  // contados en el total
 constexpr uint32_t REFRESH_INTERVAL_MS = 60UL * 1000UL;
 
 struct ServiceStatus {
@@ -26,7 +27,9 @@ struct Snapshot {
     uint8_t cpu_percent = 0;
     uint8_t ram_percent = 0;
     ServiceStatus services[MAX_SERVICES];
-    uint8_t service_count = 0;
+    uint8_t display_count = 0;   // servicios en services[] (máx. 6)
+    uint8_t service_count = 0;   // total comprobado por el servidor
+    uint8_t services_up = 0;     // de ese total, cuántos responden
     uint32_t revision = 0;
     uint32_t updated_at_ms = 0;
     bool last_fetch_failed = false;
@@ -144,13 +147,30 @@ inline void fetch_task(void *) {
     const int ram = document["ram"].as<int>();
     result.cpu_percent = static_cast<uint8_t>(cpu < 0 ? 0 : (cpu > 100 ? 100 : cpu));
     result.ram_percent = static_cast<uint8_t>(ram < 0 ? 0 : (ram > 100 ? 100 : ram));
+    // Se cuentan todos, pero en pantalla solo caben 6: van primero
+    // los caídos y se rellena con los primeros que responden, en el
+    // orden de LLAVERO_SERVICES.
+    ServiceStatus tracked[MAX_TRACKED_SERVICES];
+    uint8_t tracked_count = 0;
     result.service_count = 0;
+    result.services_up = 0;
     for (JsonObjectConst service : document["services"].as<JsonArrayConst>()) {
-        if (result.service_count >= MAX_SERVICES) break;
-        ServiceStatus &slot = result.services[result.service_count++];
+        const bool up = service["up"].as<bool>();
+        ++result.service_count;
+        if (up) ++result.services_up;
+        if (tracked_count >= MAX_TRACKED_SERVICES) continue;
+        ServiceStatus &slot = tracked[tracked_count++];
         snprintf(slot.name, sizeof(slot.name), "%s",
                  service["name"].as<const char *>() ?: "?");
-        slot.up = service["up"].as<bool>();
+        slot.up = up;
+    }
+    result.display_count = 0;
+    for (uint8_t pass = 0; pass < 2; ++pass) {
+        for (uint8_t index = 0; index < tracked_count; ++index) {
+            if (result.display_count >= MAX_SERVICES) break;
+            if (tracked[index].up != (pass == 1)) continue;
+            result.services[result.display_count++] = tracked[index];
+        }
     }
     result.has_data = true;
     snprintf(result.message, sizeof(result.message), "Actualizado");
