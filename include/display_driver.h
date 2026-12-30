@@ -55,6 +55,18 @@ static void display_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t 
     lv_display_flush_ready(disp);
 }
 
+// --- Sleep del controlador ST7735S (SLPIN/SLPOUT) ---
+// Apaga oscilador y bomba de carga del panel; la retroiluminación de
+// esta placa va fija a 3,3 V sin pin BLK, así que seguirá consumiendo
+// y puede verse un leve resplandor. Al despertar hay que esperar a que
+// la bomba de carga se estabilice antes de repintar.
+inline void display_panel_sleep(bool sleep) {
+    tft.enableSleep(sleep);
+    if (!sleep) {
+        delay(120);
+    }
+}
+
 // --- Inicialización completa: TFT físico + registro en LVGL ---
 inline void display_driver_init() {
     SPI.begin(TFT_CLK, -1, TFT_MOSI, TFT_CS);

@@ -101,11 +101,14 @@ inline void fetch_task(void *) {
     result.configured = true;
     snprintf(result.message, sizeof(result.message), "Conectando WiFi...");
 
+    Serial.printf("[HOMELAB] Consultando %s\n", homelab_config::STATUS_URL);
     if (!connect_wifi()) {
         snprintf(result.message, sizeof(result.message), "Sin WiFi");
         finish_fetch_task(result);
         return;
     }
+    Serial.printf("[HOMELAB] WiFi OK, IP %s\n",
+                  WiFi.localIP().toString().c_str());
 
     HTTPClient http;
     http.setConnectTimeout(5000);
@@ -203,6 +206,7 @@ inline void refresh() {
     portEXIT_CRITICAL(&snapshot_mux);
 
     if (xTaskCreate(fetch_task, "homelab_fetch", 8192, nullptr, 1, nullptr) != pdPASS) {
+        Serial.println("[HOMELAB] No se pudo crear la tarea de consulta");
         result.loading = false;
         snprintf(result.message, sizeof(result.message), "Sin memoria tarea");
         publish_result(result);
@@ -211,7 +215,23 @@ inline void refresh() {
 
 inline void refresh_if_due() {
     const Snapshot current = get_snapshot();
-    if (current.loading || !is_configured()) return;
+    if (current.loading) return;
+    if (!is_configured()) {
+        // Sin este aviso, una URL vacía en homelab_secrets.h dejaba la
+        // pantalla en "Conectando..." sin ninguna pista en el log.
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            Serial.println("[HOMELAB] Sin configurar: revisa "
+                           "include/homelab_secrets.h (STATUS_URL) y el WiFi");
+            Snapshot result = current;
+            result.configured = false;
+            snprintf(result.message, sizeof(result.message),
+                     "Configura HOMELAB");
+            publish_result(result);
+        }
+        return;
+    }
     const uint32_t now = millis();
     if (!has_attempted || now - last_attempt_ms >= REFRESH_INTERVAL_MS) {
         refresh();

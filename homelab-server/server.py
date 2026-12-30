@@ -22,8 +22,11 @@ Respuesta GET /status:
 import json
 import os
 import socket
+import ssl
 import time
+import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TOKEN = os.environ.get("LLAVERO_TOKEN", "")
@@ -78,13 +81,32 @@ def ram_percent():
     return max(0, min(100, round(used * 100)))
 
 
+# Los servicios internos van tras el proxy inverso con dominios tipo
+# *.workgroup, cuyo certificado no valida contra una CA pública. Solo
+# se mira el código de estado y no se envía ninguna credencial, así que
+# se acepta el certificado sin verificar: lo que distingue un servicio
+# caído es que el proxy responde 502/503/504, no el certificado.
+UNVERIFIED_TLS = ssl.create_default_context()
+UNVERIFIED_TLS.check_hostname = False
+UNVERIFIED_TLS.verify_mode = ssl.CERT_NONE
+
+
 def service_is_up(service):
     url = service.get("url")
     if url:
         try:
-            request = urllib.request.Request(url, method="GET")
-            with urllib.request.urlopen(request, timeout=CHECK_TIMEOUT_SECONDS) as response:
+            request = urllib.request.Request(
+                url, method="GET", headers={"User-Agent": "llavero-homelab"}
+            )
+            context = UNVERIFIED_TLS if url.startswith("https://") else None
+            with urllib.request.urlopen(
+                request, timeout=CHECK_TIMEOUT_SECONDS, context=context
+            ) as response:
                 return response.status < 500
+        except urllib.error.HTTPError as error:
+            # 401/403/404 también prueban que el servicio responde;
+            # solo un 5xx (p. ej. 502 del proxy sin backend) es caída.
+            return error.code < 500
         except Exception:
             return False
     host = service.get("host")
@@ -99,12 +121,20 @@ def service_is_up(service):
 
 
 def status_payload():
+    # En paralelo: con 18 servicios en serie, unos pocos caídos
+    # agotarían el timeout HTTP de 5 s del llavero.
+    if SERVICES:
+        workers = min(16, len(SERVICES))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(service_is_up, SERVICES))
+    else:
+        results = []
     return {
         "cpu": cpu_percent(),
         "ram": ram_percent(),
         "services": [
-            {"name": str(service.get("name", "?"))[:16], "up": service_is_up(service)}
-            for service in SERVICES
+            {"name": str(service.get("name", "?"))[:16], "up": up}
+            for service, up in zip(SERVICES, results)
         ],
     }
 

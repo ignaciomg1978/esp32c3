@@ -1,5 +1,8 @@
 #include <Arduino.h>
+#include <WiFi.h>
 #include <cmath>
+#include <driver/gpio.h>
+#include <esp_sleep.h>
 #include "display_driver.h"
 #include "buttons.h"
 #include "weather_service.h"
@@ -1358,6 +1361,7 @@ static void return_to_launcher() {
 static void screen_wake() {
     if (!screen_on) {
         screen_on = true;
+        display_panel_sleep(false);
         if (sleep_overlay) {
             lv_obj_add_flag(sleep_overlay, LV_OBJ_FLAG_HIDDEN);
         }
@@ -1367,15 +1371,61 @@ static void screen_wake() {
     last_activity_ms = millis();
 }
 
-static void screen_sleep() {
-    if (screen_on) {
-        screen_on = false;
-                if (sleep_overlay) {
-            lv_obj_move_foreground(sleep_overlay);
-            lv_obj_clear_flag(sleep_overlay, LV_OBJ_FLAG_HIDDEN);
-        }
-        Serial.println("Pantalla APAGADA (inactividad, visual)");
+static bool fetch_in_progress() {
+    return weather_service::get_snapshot().loading ||
+           openai_metrics::get_snapshot().loading ||
+           homelab_service::get_snapshot().loading;
+}
+
+// Light sleep, no deep sleep: los botones están en GPIO8/9/10 y solo
+// los GPIO0-5 (RTC, ocupados por la pantalla y el ADC) pueden despertar
+// de deep sleep. De light sleep despierta cualquier GPIO y se conserva
+// el estado (app abierta, datos, temporizador).
+static void enter_light_sleep() {
+    if (Serial) {
+        // Con el USB conectado, el light sleep cortaría el monitor
+        // serie y complicaría flashear; en batería sí entra.
+        Serial.println("[SLEEP] USB conectado: sin light sleep");
+        return;
     }
+
+    WiFi.disconnect(true, false);
+    WiFi.mode(WIFI_OFF);
+
+    const gpio_num_t wake_pins[] = {GPIO_NUM_8, GPIO_NUM_9, GPIO_NUM_10};
+    for (gpio_num_t pin : wake_pins) {
+        gpio_set_direction(pin, GPIO_MODE_INPUT);
+        gpio_set_pull_mode(pin, GPIO_PULLUP_ONLY);
+        gpio_wakeup_enable(pin, GPIO_INTR_LOW_LEVEL);
+    }
+    esp_sleep_enable_gpio_wakeup();
+
+    Serial.println("[SLEEP] Light sleep; despierta con cualquier boton");
+    Serial.flush();
+    esp_light_sleep_start();
+
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+    for (gpio_num_t pin : wake_pins) {
+        gpio_wakeup_disable(pin);
+    }
+    buttons_init();
+    Serial.printf("[SLEEP] Despierto, causa %d\n",
+                  static_cast<int>(esp_sleep_get_wakeup_cause()));
+}
+
+static void screen_sleep() {
+    if (!screen_on) return;
+    screen_on = false;
+    if (sleep_overlay) {
+        lv_obj_move_foreground(sleep_overlay);
+        lv_obj_clear_flag(sleep_overlay, LV_OBJ_FLAG_HIDDEN);
+    }
+    // Pintar el overlay negro antes de dormir el panel: sin pin BLK la
+    // retroiluminación sigue encendida y el negro es lo que la tapa.
+    lv_timer_handler();
+    display_panel_sleep(true);
+    Serial.println("Pantalla APAGADA (inactividad)");
+    enter_light_sleep();
 }
 
 static bool interaction_is_locked() {
@@ -1486,7 +1536,14 @@ void loop() {
 
         sample_battery_if_due(now);
 
-    // Apagado por inactividad desactivado durante el diagnóstico.
+    // Apagado por inactividad. No dormir con el temporizador en marcha
+    // (la cuenta atrás y el DONE deben seguir) ni a mitad de una
+    // consulta WiFi; en esos casos se reintenta en el siguiente loop.
+    if (screen_on && !timer_running && !fetch_in_progress() &&
+        now - last_activity_ms > SCREEN_TIMEOUT_MS) {
+        screen_sleep();
+    }
+
     lv_timer_handler();
     delay(5);
 }
